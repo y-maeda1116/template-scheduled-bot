@@ -1,0 +1,76 @@
+name: Reusable Workflow Lint
+
+# ワークフロー定義そのものを検査する。
+# - `uses:` がコミット SHA (40 桁) でピン留めされていること
+#   (リポジトリ内の ./ 参照と docker:// のダイジェスト指定は対象外)
+# - scripts/ 配下のシェルスクリプトが shellcheck を通ること
+#
+# 呼び出し側の例:
+#   jobs:
+#     workflow-lint:
+#       uses: ./.github/workflows/reusable-workflow-lint.yml
+
+on:
+  workflow_call:
+    inputs:
+      shellcheck-target:
+        description: "shellcheck で検査するディレクトリ (空白区切り。存在しないものは無視)"
+        required: false
+        type: string
+        default: "scripts"
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-lint:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check actions are pinned to a commit SHA
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          status=0
+          for f in .github/workflows/*.yml .github/workflows/*.yaml .github/actions/*/action.yml .github/actions/*/action.yaml; do
+            while IFS=: read -r line ref; do
+              case "$ref" in
+                ./*) continue ;;
+                docker://*@sha256:*) continue ;;
+              esac
+              if ! [[ "$ref" =~ @[0-9a-f]{40}$ ]]; then
+                echo "::error file=$f,line=$line::コミット SHA でピン留めされていません: $ref"
+                status=1
+              fi
+            done < <(grep -nE '^\s*(-\s*)?uses:\s*' "$f" \
+              | sed -E 's/^([0-9]+):\s*(-\s*)?uses:\s*/\1:/; s/\s+#.*$//' \
+              | tr -d "\"'" || true)
+          done
+          if [ "$status" -eq 0 ]; then
+            echo "すべての uses: がコミット SHA でピン留めされています。"
+          fi
+          exit "$status"
+
+      - name: Run shellcheck
+        env:
+          SHELLCHECK_TARGET: ${{ inputs.shellcheck-target }}
+        run: |
+          set -euo pipefail
+          read -r -a targets <<< "$SHELLCHECK_TARGET"
+          files=()
+          for t in "${targets[@]}"; do
+            [ -d "$t" ] || continue
+            while IFS= read -r -d '' f; do
+              files+=("$f")
+            done < <(find "$t" -type f -name '*.sh' -print0)
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "検査対象のシェルスクリプトはありません。"
+            exit 0
+          fi
+          shellcheck "${files[@]}"

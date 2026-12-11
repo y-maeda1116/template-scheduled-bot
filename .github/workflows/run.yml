@@ -1,0 +1,100 @@
+name: Run
+
+# bot を定期実行し、通知済みの記録 (data/state.json) を main にコミットする。
+# このコミットは GITHUB_TOKEN で push するので、CI などの他のワークフローは起動しない。
+#
+# 利用前に、Settings → Secrets and variables → Actions で次を設定する。
+#   - Secret   DISCORD_WEBHOOK_URL: 通知先の Webhook
+#   - Variable WATCH_REPO         : 監視するリポジトリ (owner/name)。省略時は cli/cli
+
+on:
+  schedule:
+    # 時刻は UTC。毎時 0 分は GitHub 全体で混み合い、遅延や実行の取りこぼしが起きやすいので避ける
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "通知も記録もせず、送る内容をログに出す"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# 前の実行が終わってから次を動かす (状態ファイルの取り合いと二重通知を防ぐ)
+concurrency:
+  group: run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Run bot
+    # テンプレートリポジトリ自身では動かさない
+    if: ${{ !github.event.repository.is_template }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # data/state.json を push する
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WATCH_REPO: ${{ vars.WATCH_REPO }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(-dry-run)
+          fi
+          go run ./cmd/bot "${args[@]}"
+
+      # bot が途中で失敗しても、送れた分の記録は残す (残さないと次回に二重で通知する)
+      - name: Commit state
+        if: ${{ !cancelled() }}
+        run: |
+          git add data/state.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "状態に変更はありません"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "chore(state): 通知済みの記録を更新"
+          # 実行中に main が進んでいたら、取り込んでから push し直す
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            echo "push に失敗しました ($attempt 回目)。main を取り込んで再試行します"
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                pull --rebase
+          done
+          echo "::error::状態ファイルを push できませんでした"
+          exit 1
+
+      # 定期実行の失敗は誰も見ていないと気づけないので、通知先に知らせる
+      - name: Notify failure
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::warning::DISCORD_WEBHOOK_URL が未設定のため、失敗を通知できません"
+            exit 0
+          fi
+          payload=$(jq -n --arg content "⚠️ $REPOSITORY の定期実行が失敗しました: $RUN_URL" \
+            '{content: $content, allowed_mentions: {parse: []}}')
+          curl --silent --show-error --fail --max-time 20 --retry 2 \
+            -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK_URL" > /dev/null
