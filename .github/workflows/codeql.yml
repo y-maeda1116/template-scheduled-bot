@@ -40,10 +40,9 @@ jobs:
         with:
           languages: go
 
-      # Go はビルド時にコードを抽出する。desktop (Wails) は Linux で
-      # webkit/gtk のシステム依存が必要なため対象外とし、cli と internal のみビルドする。
+      # Go はビルド時にコードを抽出する
       - name: Build Go packages
-        run: go build ./cmd/cli/... ./cmd/app/... ./internal/...
+        run: go build ./...
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@416ff0dea110f80f0f56f0046500dbf7420e4bb0 # codeql-bundle-v2.27.1
