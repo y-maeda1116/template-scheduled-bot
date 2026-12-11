@@ -1,0 +1,24 @@
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # 新しく公表された脆弱性で main が赤くなったことに、PR が無くても気づけるようにする
+    - cron: "23 21 * * 0" # 毎週月曜 06:23 JST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go-security:
+    name: Go Security
+    uses: ./.github/workflows/reusable-go-security.yml
+
+  secret-scan:
+    name: Secret Scan
+    uses: ./.github/workflows/reusable-secret-scan.yml
+    with:
+      scan-tool: "both"

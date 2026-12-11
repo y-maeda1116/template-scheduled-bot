@@ -1,0 +1,79 @@
+name: Reusable Go Security
+
+on:
+  workflow_call:
+    inputs:
+      go-version:
+        description: "Go version to use"
+        required: false
+        type: string
+        # 1.27.x = マイナーを固定しパッチに自動追従。正確なパッチピンだと stdlib の
+        # セキュリティ修正 (GO-2026-6218/6090/5972/5026 等) のたびに手動バンプが必要で
+        # 定期監査が失敗し続ける (Issue #60)。マイナー (1.28) は手動更新のまま。
+        # 呼び出し側の go.mod の go 指示より古いと lint / govulncheck が動かないため、
+        # 配布先の go.mod が上がったら追従する。
+        default: "1.27.x"
+      golangci-lint-version:
+        description: "golangci-lint version"
+        required: false
+        type: string
+        # go.mod の go 指示以上の Go でビルドされた版であること
+        # (古い Go でビルドされた版は、新しい go.mod の設定をロードできない)。
+        default: "v2.16.0"
+      govulncheck-version:
+        description: "govulncheck version"
+        required: false
+        type: string
+        # 古い版は新しい Go でビルドできないことがある (例: v1.1.3 は Go 1.26 で
+        # x/tools@v0.23.0 がコンパイルエラー)。Go のマイナーを上げるときに合わせて更新する。
+        default: "v1.11.0"
+      working-directory:
+        description: "Working directory for lint/vulncheck (e.g. a nested Go module)"
+        required: false
+        type: string
+        default: "."
+      golangci-config:
+        description: "Path to golangci-lint config, repo-relative (resolved against github.workspace). Use configs/.golangci.yml for the synced shared config."
+        required: false
+        type: string
+        # 既定はリポ直下の独自設定。sync で配布される共通設定 (configs/.golangci.yml) を
+        # 使う場合は明示指定する。既定を変えると独自設定を持つ呼び出し側の検査内容が変わる。
+        default: ".golangci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  go-security:
+    name: Go Security Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ inputs.go-version }}
+          # go-version が 1.27.x のようなパッチ範囲のとき、ランナーのツールキャッシュに
+          # 古いパッチがあればそれを優先してしまうため、最新パッチの解決を強制する。
+          check-latest: true
+
+      # golangci-lint v2 fails on relative ../ config paths under --path-mode=abs,
+      # so resolve the config against the workspace root here (github.workspace is
+      # reliably available inside the workflow's own step context).
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          version: ${{ inputs.golangci-lint-version }}
+          working-directory: ${{ inputs.working-directory }}
+          args: --config=${{ github.workspace }}/${{ inputs.golangci-config }} ./...
+
+      - name: Run govulncheck
+        env:
+          CGO_ENABLED: "0"
+          GOVULNCHECK_VERSION: ${{ inputs.govulncheck-version }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          govulncheck ./...

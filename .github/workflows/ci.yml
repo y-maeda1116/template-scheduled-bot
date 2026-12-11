@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Vet / Test / Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Format
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt でフォーマットしてください"; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -cover ./...
+
+      - name: Build
+        run: go build ./...
+
+      # 外部に通知せず、取得から判定までが実際に動くことを確かめる
+      - name: Dry run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: go run ./cmd/bot -dry-run
+
+  # ワークフロー自体の検査 (SHA ピン留め・シェルスクリプト)
+  workflow-lint:
+    name: Workflow Lint
+    uses: ./.github/workflows/reusable-workflow-lint.yml
