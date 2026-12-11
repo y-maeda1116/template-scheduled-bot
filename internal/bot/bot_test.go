@@ -69,6 +69,25 @@ func TestRunNotifiesNewItemsOldestFirst(t *testing.T) {
 	}
 }
 
+func TestRunNotifiesDuplicateIDOnce(t *testing.T) {
+	notifier := &fakeNotifier{}
+	seen := &fakeSeen{ids: []string{"1"}}
+
+	result, err := Run(t.Context(), &fakeSource{items: items("7", "7", "1")}, notifier, seen, Options{MaxNotify: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != (Result{Fetched: 3, New: 1, Notified: 1}) {
+		t.Errorf("result = %+v", result)
+	}
+	if len(notifier.sent) != 1 {
+		t.Errorf("sent = %q", notifier.sent)
+	}
+	if !slices.Equal(seen.ids, []string{"1", "7"}) {
+		t.Errorf("seen = %v", seen.ids)
+	}
+}
+
 func TestRunFirstRunRecordsWithoutNotifying(t *testing.T) {
 	notifier := &fakeNotifier{}
 	seen := &fakeSeen{fresh: true}

@@ -79,10 +79,13 @@ func Run(ctx context.Context, src Source, notifier Notifier, seen Seen, opts Opt
 		return result, nil
 	}
 
-	// 古いものから順に通知する
+	// 古いものから順に通知する。取得結果に同じ ID が 2 回あっても (ページの境目で
+	// 重なる API や、複数の取得元をまとめる Source)、通知は 1 回にする
 	var fresh []source.Item
+	queued := make(map[string]bool)
 	for _, item := range slices.Backward(items) {
-		if !seen.Has(item.ID) {
+		if !seen.Has(item.ID) && !queued[item.ID] {
+			queued[item.ID] = true
 			fresh = append(fresh, item)
 		}
 	}
