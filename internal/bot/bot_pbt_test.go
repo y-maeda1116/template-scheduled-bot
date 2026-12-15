@@ -6,16 +6,46 @@ package bot
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
-	"pgregory.net/rapid"
-
 	"github.com/y-maeda1116/template-scheduled-bot/internal/source"
 	"github.com/y-maeda1116/template-scheduled-bot/internal/state"
 )
+
+// check は乱数の種を変えながら f を n 回実行する (標準ライブラリだけで書いた簡単なプロパティベーステスト)。
+// 失敗したら、その種で再実行するコマンドを表示する。PBT_SEED=<数> を付けると、その種だけを実行する。
+func check(t *testing.T, n int, f func(t *testing.T, r *rand.Rand)) {
+	t.Helper()
+	var seeds []uint64
+	if s := os.Getenv("PBT_SEED"); s != "" {
+		v, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			t.Fatalf("PBT_SEED=%q: %v", s, err)
+		}
+		seeds = []uint64{v}
+	} else {
+		base := rand.Uint64()
+		for i := range uint64(n) {
+			seeds = append(seeds, base+i)
+		}
+	}
+	for _, seed := range seeds {
+		if !t.Run("seed="+strconv.FormatUint(seed, 10), func(t *testing.T) {
+			f(t, rand.New(rand.NewPCG(seed, seed)))
+		}) {
+			t.Logf("再現: PBT_SEED=%d go test -run '^%s$' ./...", seed, t.Name())
+			return
+		}
+	}
+}
+
+// intRange は lo 以上 hi 以下の整数を返す。
+func intRange(r *rand.Rand, lo, hi int) int { return lo + r.IntN(hi-lo+1) }
 
 // cappedSeen は上限つきの記録 (state.State の Add と同じ「溢れたら古いものから忘れる」)。
 type cappedSeen struct {
@@ -96,20 +126,22 @@ func toItems(ids []string) []source.Item {
 	return out
 }
 
-// idsGen は ID の列。小さい文字集合から引いて重複を起こしやすくし、
+// genIDs は ID の列。小さい文字集合から引いて重複を起こしやすくし、
 // 境目の値 (同じ ID が連続する [7,7]、全部同じ、空) を混ぜる。
-func idsGen(minLen, maxLen int) *rapid.Generator[[]string] {
-	return rapid.Custom(func(t *rapid.T) []string {
-		alphabet := rapid.IntRange(1, 12).Draw(t, "alphabet")
-		id := rapid.Map(rapid.IntRange(1, alphabet), strconv.Itoa)
-		return rapid.OneOf(
-			rapid.SliceOfN(id, minLen, maxLen),
-			rapid.Just([]string{"7", "7"}),
-			rapid.Map(rapid.IntRange(max(minLen, 1), max(maxLen, 1)), func(n int) []string {
-				return slices.Repeat([]string{"7"}, n)
-			}),
-		).Draw(t, "ids")
-	})
+func genIDs(r *rand.Rand, minLen, maxLen int) []string {
+	switch r.IntN(3) {
+	case 0:
+		alphabet := intRange(r, 1, 12)
+		ids := make([]string, intRange(r, minLen, maxLen))
+		for i := range ids {
+			ids[i] = strconv.Itoa(intRange(r, 1, alphabet))
+		}
+		return ids
+	case 1:
+		return []string{"7", "7"}
+	default:
+		return slices.Repeat([]string{"7"}, intRange(r, max(minLen, 1), max(maxLen, 1)))
+	}
 }
 
 type scenario struct {
@@ -118,40 +150,50 @@ type scenario struct {
 	failing     map[string]bool
 }
 
-func scenarioGen() *rapid.Generator[scenario] {
-	return rapid.Custom(func(t *rapid.T) scenario {
-		seen := rapid.SliceOfN(rapid.Map(rapid.IntRange(1, 12), strconv.Itoa), 0, 6).Draw(t, "seen")
-		seen = slices.Compact(slices.Sorted(slices.Values(seen)))
-		items := idsGen(1, 20).Draw(t, "items") // 0 件は ErrNoItems なので別に試す
-		limit := rapid.OneOf(
-			rapid.Just(len(seen)+len(items)), // 上限ちょうど
-			rapid.IntRange(max(len(seen), 1), 30),
-			rapid.Just(500),
-		).Draw(t, "limit")
-		if len(seen) > limit {
-			seen = seen[len(seen)-limit:]
+func genScenario(r *rand.Rand) scenario {
+	seen := make([]string, intRange(r, 0, 6))
+	for i := range seen {
+		seen[i] = strconv.Itoa(intRange(r, 1, 12))
+	}
+	seen = slices.Compact(slices.Sorted(slices.Values(seen)))
+	items := genIDs(r, 1, 20) // 0 件は ErrNoItems なので別に試す
+	var limit int
+	switch r.IntN(3) {
+	case 0:
+		limit = len(seen) + len(items) // 上限ちょうど
+	case 1:
+		limit = intRange(r, max(len(seen), 1), 30)
+	default:
+		limit = 500
+	}
+	if len(seen) > limit {
+		seen = seen[len(seen)-limit:]
+	}
+	var maxN int
+	switch r.IntN(4) {
+	case 0:
+		maxN = 0 // 上限なし
+	case 1:
+		maxN = 1
+	case 2:
+		maxN = len(items) // 新着の数ちょうど付近
+	default:
+		maxN = intRange(r, 0, 8)
+	}
+	failing := map[string]bool{}
+	if r.IntN(3) == 0 {
+		for range intRange(r, 0, 3) {
+			failing[strconv.Itoa(intRange(r, 1, 12))] = true
 		}
-		maxN := rapid.OneOf(
-			rapid.Just(0), // 上限なし
-			rapid.Just(1),
-			rapid.Just(len(items)), // 新着の数ちょうど付近
-			rapid.IntRange(0, 8),
-		).Draw(t, "maxN")
-		failing := map[string]bool{}
-		if rapid.IntRange(0, 2).Draw(t, "failMode") == 0 {
-			for _, id := range rapid.SliceOfN(rapid.Map(rapid.IntRange(1, 12), strconv.Itoa), 0, 3).Draw(t, "failing") {
-				failing[id] = true
-			}
-		}
-		return scenario{seen: seen, items: items, limit: limit, maxN: maxN, failing: failing}
-	})
+	}
+	return scenario{seen: seen, items: items, limit: limit, maxN: maxN, failing: failing}
 }
 
 // 初回 (記録が無い) は、通知せずに記録だけする。
 func TestPBTFirstRunIsSilent(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		ids := idsGen(1, 20).Draw(t, "items")
-		maxN := rapid.IntRange(0, 5).Draw(t, "maxN")
+	check(t, 100, func(t *testing.T, r *rand.Rand) {
+		ids := genIDs(r, 1, 20)
+		maxN := intRange(r, 0, 5)
 		notifier := &okNotifier{failing: map[string]bool{}}
 		seen := &cappedSeen{fresh: true, cap: 500}
 
@@ -173,8 +215,8 @@ func TestPBTFirstRunIsSilent(t *testing.T) {
 // 通知するのは記録に無い取得済みの項目だけで、同じ項目を 2 回通知しない。
 // 件数は MaxNotify まで。失敗しなければ、通知した数 + 次回に回した数 = 新着の数。
 func TestPBTRunNotifiesEachNewItemOnce(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		s := scenarioGen().Draw(t, "scenario")
+	check(t, 100, func(t *testing.T, r *rand.Rand) {
+		s := genScenario(r)
 		notifier := &okNotifier{failing: s.failing}
 		seen := &cappedSeen{cap: s.limit, ids: slices.Clone(s.seen)}
 
@@ -203,8 +245,8 @@ func TestPBTRunNotifiesEachNewItemOnce(t *testing.T) {
 
 // モデルとの差分テスト: 通知した列・次回に回した数・記録・失敗の有無が一致する。
 func TestPBTRunMatchesModel(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		s := scenarioGen().Draw(t, "scenario")
+	check(t, 100, func(t *testing.T, r *rand.Rand) {
+		s := genScenario(r)
 		notifier := &okNotifier{failing: s.failing}
 		seen := &cappedSeen{cap: s.limit, ids: slices.Clone(s.seen)}
 
@@ -229,18 +271,14 @@ func TestPBTRunMatchesModel(t *testing.T) {
 // 同じ取得結果でもう 1 回実行しても通知しない
 // (記録の数 + 取得した数が上限以下で、MaxNotify の制限も失敗も無いとき)。
 func TestPBTRerunIsSilent(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
+	check(t, 100, func(t *testing.T, r *rand.Rand) {
 		// 実際の状態 (上限 500) を使う。境目に当てるため、記録を上限ちょうど近くまで埋める
-		fill := rapid.OneOf(
-			rapid.Just(0),
-			rapid.IntRange(0, 6),
-			rapid.Just(500-12-1), // 取得の ID 数 (最大 12) を足して上限ちょうど
-		).Draw(t, "fill")
+		fill := [...]int{0, intRange(r, 0, 6), 500 - 12 - 1}[r.IntN(3)] // 最後は取得の ID 数 (最大 12) を足して上限ちょうど
 		var prior []string
 		for i := range fill {
 			prior = append(prior, "old"+strconv.Itoa(i))
 		}
-		items := idsGen(1, 12).Draw(t, "items")
+		items := genIDs(r, 1, 12)
 		st := &state.State{Version: 1, Seen: prior}
 
 		src := &fakeSource{items: toItems(items)}
@@ -261,9 +299,9 @@ func TestPBTRerunIsSilent(t *testing.T) {
 
 // 取得結果が 0 件なら失敗として扱い、何も通知しない。
 func TestPBTEmptyFetchIsError(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
+	check(t, 100, func(t *testing.T, r *rand.Rand) {
 		notifier := &okNotifier{failing: map[string]bool{}}
-		seen := &cappedSeen{fresh: rapid.Bool().Draw(t, "fresh"), cap: 500}
+		seen := &cappedSeen{fresh: r.IntN(2) == 0, cap: 500}
 		_, err := Run(context.Background(), &fakeSource{}, notifier, seen, Options{})
 		if !errors.Is(err, ErrNoItems) || len(notifier.sent) != 0 {
 			t.Fatalf("err=%v sent=%v", err, notifier.sent)

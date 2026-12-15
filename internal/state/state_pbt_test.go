@@ -3,12 +3,42 @@ package state
 // 別途の検証で確かめた性質のうち、記録の保存 (Add) の部分をモデルと突き合わせる。
 
 import (
+	"math/rand/v2"
+	"os"
 	"slices"
 	"strconv"
 	"testing"
-
-	"pgregory.net/rapid"
 )
+
+// check は乱数の種を変えながら f を n 回実行する (標準ライブラリだけで書いた簡単なプロパティベーステスト)。
+// 失敗したら、その種で再実行するコマンドを表示する。PBT_SEED=<数> を付けると、その種だけを実行する。
+func check(t *testing.T, n int, f func(t *testing.T, r *rand.Rand)) {
+	t.Helper()
+	var seeds []uint64
+	if s := os.Getenv("PBT_SEED"); s != "" {
+		v, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			t.Fatalf("PBT_SEED=%q: %v", s, err)
+		}
+		seeds = []uint64{v}
+	} else {
+		base := rand.Uint64()
+		for i := range uint64(n) {
+			seeds = append(seeds, base+i)
+		}
+	}
+	for _, seed := range seeds {
+		if !t.Run("seed="+strconv.FormatUint(seed, 10), func(t *testing.T) {
+			f(t, rand.New(rand.NewPCG(seed, seed)))
+		}) {
+			t.Logf("再現: PBT_SEED=%d go test -run '^%s$' ./...", seed, t.Name())
+			return
+		}
+	}
+}
+
+// intRange は lo 以上 hi 以下の整数を返す。
+func intRange(r *rand.Rand, lo, hi int) int { return lo + r.IntN(hi-lo+1) }
 
 // modelAdd は記録に無ければ末尾に足し、上限を超えたら古いものから忘れる。
 func modelAdd(seen []string, id string) []string {
@@ -23,15 +53,19 @@ func modelAdd(seen []string, id string) []string {
 }
 
 func TestPBTAddMatchesModel(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
+	check(t, 100, func(t *testing.T, r *rand.Rand) {
 		// 上限の手前・ちょうど・超えた直後を通るよう、連続した ID を先に入れる
-		prefix := rapid.SampledFrom([]int{0, 3, maxSeen - 1, maxSeen, maxSeen + 1}).Draw(t, "prefix")
-		span := rapid.SampledFrom([]int{3, maxSeen, maxSeen + 1, maxSeen + 200}).Draw(t, "span")
+		prefixes := []int{0, 3, maxSeen - 1, maxSeen, maxSeen + 1}
+		spans := []int{3, maxSeen, maxSeen + 1, maxSeen + 200}
+		prefix := prefixes[r.IntN(len(prefixes))]
+		span := spans[r.IntN(len(spans))]
 		var ids []string
 		for i := range prefix {
 			ids = append(ids, strconv.Itoa(i))
 		}
-		ids = append(ids, rapid.SliceOfN(rapid.Map(rapid.IntRange(0, span), strconv.Itoa), 0, 50).Draw(t, "tail")...)
+		for range intRange(r, 0, 50) {
+			ids = append(ids, strconv.Itoa(intRange(r, 0, span)))
+		}
 
 		s := &State{Version: currentVersion}
 		var want []string
