@@ -1,0 +1,272 @@
+package bot
+
+// 別途の検証で確かめた性質を、実装そのものに対するプロパティベーステストにしたもの。
+// モデル (modelAddSeen・modelRun) はテスト内に素朴に書いた参照実装で、Run と突き合わせる。
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"pgregory.net/rapid"
+
+	"github.com/y-maeda1116/template-scheduled-bot/internal/source"
+	"github.com/y-maeda1116/template-scheduled-bot/internal/state"
+)
+
+// cappedSeen は上限つきの記録 (state.State の Add と同じ「溢れたら古いものから忘れる」)。
+type cappedSeen struct {
+	fresh bool
+	cap   int
+	ids   []string
+}
+
+func (c *cappedSeen) Fresh() bool        { return c.fresh }
+func (c *cappedSeen) Has(id string) bool { return slices.Contains(c.ids, id) }
+func (c *cappedSeen) Add(id string)      { c.ids = modelAddSeen(c.cap, c.ids, id) }
+
+// modelAddSeen は記録に無ければ末尾に足し、上限を超えたら古いものから忘れる。
+func modelAddSeen(limit int, seen []string, id string) []string {
+	if slices.Contains(seen, id) {
+		return seen
+	}
+	out := append(slices.Clone(seen), id)
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+// okNotifier は ID ごとに成否が決まる通知先。送った ID を順に覚える。
+type okNotifier struct {
+	failing map[string]bool
+	sent    []string
+}
+
+func (n *okNotifier) Notify(_ context.Context, message string) error {
+	id := message[strings.LastIndex(message, "/")+1:]
+	if n.failing[id] {
+		return errors.New("notify failed")
+	}
+	n.sent = append(n.sent, id)
+	return nil
+}
+
+type modelOut struct {
+	notified []string
+	deferred int
+	seen     []string
+	failed   bool
+	newCount int
+}
+
+// modelRun は初回でないときの Run のモデル。取得結果 (新しい順) を古い順にして、
+// 記録にも既出にも無いものだけを新着にし、上限まで通知する。失敗したらそこで止める。
+func modelRun(limit, maxN int, failing map[string]bool, seen, newestFirst []string) modelOut {
+	var fresh []string
+	for _, id := range slices.Backward(newestFirst) {
+		if !slices.Contains(seen, id) && !slices.Contains(fresh, id) {
+			fresh = append(fresh, id)
+		}
+	}
+	out := modelOut{seen: seen, newCount: len(fresh)}
+	for i, id := range fresh {
+		if maxN > 0 && i >= maxN {
+			out.deferred = len(fresh) - i
+			break
+		}
+		if failing[id] {
+			out.failed = true
+			break
+		}
+		out.notified = append(out.notified, id)
+		out.seen = modelAddSeen(limit, out.seen, id)
+	}
+	return out
+}
+
+func toItems(ids []string) []source.Item {
+	out := make([]source.Item, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, source.Item{ID: id, Title: "t" + id, URL: "https://example.test/" + id})
+	}
+	return out
+}
+
+// idsGen は ID の列。小さい文字集合から引いて重複を起こしやすくし、
+// 境目の値 (同じ ID が連続する [7,7]、全部同じ、空) を混ぜる。
+func idsGen(minLen, maxLen int) *rapid.Generator[[]string] {
+	return rapid.Custom(func(t *rapid.T) []string {
+		alphabet := rapid.IntRange(1, 12).Draw(t, "alphabet")
+		id := rapid.Map(rapid.IntRange(1, alphabet), strconv.Itoa)
+		return rapid.OneOf(
+			rapid.SliceOfN(id, minLen, maxLen),
+			rapid.Just([]string{"7", "7"}),
+			rapid.Map(rapid.IntRange(max(minLen, 1), max(maxLen, 1)), func(n int) []string {
+				return slices.Repeat([]string{"7"}, n)
+			}),
+		).Draw(t, "ids")
+	})
+}
+
+type scenario struct {
+	seen, items []string
+	limit, maxN int
+	failing     map[string]bool
+}
+
+func scenarioGen() *rapid.Generator[scenario] {
+	return rapid.Custom(func(t *rapid.T) scenario {
+		seen := rapid.SliceOfN(rapid.Map(rapid.IntRange(1, 12), strconv.Itoa), 0, 6).Draw(t, "seen")
+		seen = slices.Compact(slices.Sorted(slices.Values(seen)))
+		items := idsGen(1, 20).Draw(t, "items") // 0 件は ErrNoItems なので別に試す
+		limit := rapid.OneOf(
+			rapid.Just(len(seen)+len(items)), // 上限ちょうど
+			rapid.IntRange(max(len(seen), 1), 30),
+			rapid.Just(500),
+		).Draw(t, "limit")
+		if len(seen) > limit {
+			seen = seen[len(seen)-limit:]
+		}
+		maxN := rapid.OneOf(
+			rapid.Just(0), // 上限なし
+			rapid.Just(1),
+			rapid.Just(len(items)), // 新着の数ちょうど付近
+			rapid.IntRange(0, 8),
+		).Draw(t, "maxN")
+		failing := map[string]bool{}
+		if rapid.IntRange(0, 2).Draw(t, "failMode") == 0 {
+			for _, id := range rapid.SliceOfN(rapid.Map(rapid.IntRange(1, 12), strconv.Itoa), 0, 3).Draw(t, "failing") {
+				failing[id] = true
+			}
+		}
+		return scenario{seen: seen, items: items, limit: limit, maxN: maxN, failing: failing}
+	})
+}
+
+// 初回 (記録が無い) は、通知せずに記録だけする。
+func TestPBTFirstRunIsSilent(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		ids := idsGen(1, 20).Draw(t, "items")
+		maxN := rapid.IntRange(0, 5).Draw(t, "maxN")
+		notifier := &okNotifier{failing: map[string]bool{}}
+		seen := &cappedSeen{fresh: true, cap: 500}
+
+		res, err := Run(context.Background(), &fakeSource{items: toItems(ids)}, notifier, seen, Options{MaxNotify: maxN})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(notifier.sent) != 0 || res.Notified != 0 || !res.FirstRun {
+			t.Fatalf("first run notified: sent=%v result=%+v", notifier.sent, res)
+		}
+		for _, id := range ids {
+			if !seen.Has(id) {
+				t.Fatalf("id %q was not recorded on first run", id)
+			}
+		}
+	})
+}
+
+// 通知するのは記録に無い取得済みの項目だけで、同じ項目を 2 回通知しない。
+// 件数は MaxNotify まで。失敗しなければ、通知した数 + 次回に回した数 = 新着の数。
+func TestPBTRunNotifiesEachNewItemOnce(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		s := scenarioGen().Draw(t, "scenario")
+		notifier := &okNotifier{failing: s.failing}
+		seen := &cappedSeen{cap: s.limit, ids: slices.Clone(s.seen)}
+
+		res, err := Run(context.Background(), &fakeSource{items: toItems(s.items)}, notifier, seen, Options{MaxNotify: s.maxN})
+
+		sent := notifier.sent
+		if len(slices.Compact(slices.Sorted(slices.Values(sent)))) != len(sent) {
+			t.Fatalf("duplicate notification: %v (seen=%v items=%v)", sent, s.seen, s.items)
+		}
+		for _, id := range sent {
+			if slices.Contains(s.seen, id) || !slices.Contains(s.items, id) {
+				t.Fatalf("notified %q which is already seen or not fetched", id)
+			}
+		}
+		if s.maxN > 0 && len(sent) > s.maxN {
+			t.Fatalf("notified %d > MaxNotify %d", len(sent), s.maxN)
+		}
+		if res.Notified != len(sent) {
+			t.Fatalf("Result.Notified=%d but sent %d", res.Notified, len(sent))
+		}
+		if err == nil && res.Notified+res.Deferred != res.New {
+			t.Fatalf("notified %d + deferred %d != new %d", res.Notified, res.Deferred, res.New)
+		}
+	})
+}
+
+// モデルとの差分テスト: 通知した列・次回に回した数・記録・失敗の有無が一致する。
+func TestPBTRunMatchesModel(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		s := scenarioGen().Draw(t, "scenario")
+		notifier := &okNotifier{failing: s.failing}
+		seen := &cappedSeen{cap: s.limit, ids: slices.Clone(s.seen)}
+
+		res, err := Run(context.Background(), &fakeSource{items: toItems(s.items)}, notifier, seen, Options{MaxNotify: s.maxN})
+		want := modelRun(s.limit, s.maxN, s.failing, s.seen, s.items)
+
+		if (err != nil) != want.failed {
+			t.Fatalf("err=%v, model failed=%v", err, want.failed)
+		}
+		if !slices.Equal(notifier.sent, want.notified) {
+			t.Fatalf("notified %v, model %v (seen=%v items=%v maxN=%d)", notifier.sent, want.notified, s.seen, s.items, s.maxN)
+		}
+		if res.New != want.newCount || res.Deferred != want.deferred {
+			t.Fatalf("New/Deferred = %d/%d, model %d/%d", res.New, res.Deferred, want.newCount, want.deferred)
+		}
+		if !slices.Equal(seen.ids, want.seen) {
+			t.Fatalf("seen %v, model %v", seen.ids, want.seen)
+		}
+	})
+}
+
+// 同じ取得結果でもう 1 回実行しても通知しない
+// (記録の数 + 取得した数が上限以下で、MaxNotify の制限も失敗も無いとき)。
+func TestPBTRerunIsSilent(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// 実際の状態 (上限 500) を使う。境目に当てるため、記録を上限ちょうど近くまで埋める
+		fill := rapid.OneOf(
+			rapid.Just(0),
+			rapid.IntRange(0, 6),
+			rapid.Just(500-12-1), // 取得の ID 数 (最大 12) を足して上限ちょうど
+		).Draw(t, "fill")
+		var prior []string
+		for i := range fill {
+			prior = append(prior, "old"+strconv.Itoa(i))
+		}
+		items := idsGen(1, 12).Draw(t, "items")
+		st := &state.State{Version: 1, Seen: prior}
+
+		src := &fakeSource{items: toItems(items)}
+		notifier := &okNotifier{failing: map[string]bool{}}
+		if _, err := Run(context.Background(), src, notifier, st, Options{}); err != nil {
+			t.Fatal(err)
+		}
+		first := len(notifier.sent)
+		res, err := Run(context.Background(), src, notifier, st, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Notified != 0 || len(notifier.sent) != first {
+			t.Fatalf("rerun notified again: %v (items=%v)", notifier.sent, items)
+		}
+	})
+}
+
+// 取得結果が 0 件なら失敗として扱い、何も通知しない。
+func TestPBTEmptyFetchIsError(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		notifier := &okNotifier{failing: map[string]bool{}}
+		seen := &cappedSeen{fresh: rapid.Bool().Draw(t, "fresh"), cap: 500}
+		_, err := Run(context.Background(), &fakeSource{}, notifier, seen, Options{})
+		if !errors.Is(err, ErrNoItems) || len(notifier.sent) != 0 {
+			t.Fatalf("err=%v sent=%v", err, notifier.sent)
+		}
+	})
+}
