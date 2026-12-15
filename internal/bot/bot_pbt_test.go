@@ -29,14 +29,15 @@ func check(t *testing.T, n int, f func(t *testing.T, r *rand.Rand)) {
 		}
 		seeds = []uint64{v}
 	} else {
-		base := rand.Uint64()
-		for i := range uint64(n) {
-			seeds = append(seeds, base+i)
+		seed := rand.Uint64() //nolint:gosec // G404: テストの入力を作るための種で、暗号には使わない
+		for range n {
+			seeds = append(seeds, seed)
+			seed++
 		}
 	}
 	for _, seed := range seeds {
 		if !t.Run("seed="+strconv.FormatUint(seed, 10), func(t *testing.T) {
-			f(t, rand.New(rand.NewPCG(seed, seed)))
+			f(t, rand.New(rand.NewPCG(seed, seed))) //nolint:gosec // G404: テストの入力を作るだけで、暗号には使わない
 		}) {
 			t.Logf("再現: PBT_SEED=%d go test -run '^%s$' ./...", seed, t.Name())
 			return
