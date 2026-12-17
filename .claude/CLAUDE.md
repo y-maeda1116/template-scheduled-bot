@@ -27,7 +27,8 @@ gofmt -l . && go vet ./... && go test -race ./... && go run ./cmd/bot -dry-run
 
 - `uses:` はコミット SHA でピン留めする（CI の Workflow Lint が検査する）
 - `${{ }}` の値は `run:` に直接書かず、`env:` で渡す
-- `reusable-*.yml`・`.golangci.yml`（`configs/` の写し）・`scripts/apply-security.sh`・`CODEOWNERS` は security-base から同期される。直すときは security-base 側を直す
+- 共通ワークフロー（`reusable-*.yml`）は security-base のものをタグの SHA で固定して呼ぶ。新しい版が出ると Dependabot が PR を出す
+- `.golangci.yml`（`configs/` の写し）・`scripts/apply-security.sh`・`CODEOWNERS` は security-base から同期される。直すときは security-base 側を直す
 
 ## コミット規約
 
