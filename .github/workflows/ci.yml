@@ -48,4 +48,4 @@ jobs:
   # ワークフロー自体の検査 (SHA ピン留め・シェルスクリプト)
   workflow-lint:
     name: Workflow Lint
-    uses: ./.github/workflows/reusable-workflow-lint.yml
+    uses: y-maeda1116/security-base/.github/workflows/reusable-workflow-lint.yml@87ef71874a86ea813f42d0aefab018ed53c59a70 # v1.0.0
