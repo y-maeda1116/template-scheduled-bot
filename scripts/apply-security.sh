@@ -3,13 +3,17 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: apply-security.sh <repo>
+Usage: apply-security.sh [--dry-run] <repo>
 
 Apply security settings to a GitHub repository.
 Branch protection is managed by gh-infra rulesets in the infrastructure repository.
 
 Arguments:
   repo    Repository in owner/repo format (e.g. myorg/myproject)
+
+Options:
+  --dry-run  Only read and show the current settings. Exits with 1 if any
+             required setting is not enabled
 
 Required environment:
   GITHUB_TOKEN  GitHub personal access token with repo/admin scope
@@ -20,11 +24,16 @@ EOF
   exit 1
 }
 
-if [[ $# -lt 1 ]]; then
-  usage
-fi
-
-REPO="$1"
+DRY_RUN=false
+REPO=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=true ;;
+    -*) echo "Error: unknown option: $arg" >&2; usage ;;
+    *) [[ -z "$REPO" ]] || usage; REPO="$arg" ;;
+  esac
+done
+[[ -n "$REPO" ]] || usage
 
 if [[ -z "${GITHUB_TOKEN:-}" ]]; then
   GITHUB_TOKEN="$(gh auth token 2>/dev/null || true)"
@@ -42,26 +51,31 @@ fi
 # 存在しないリポ名や権限不足は、設定を変える前にここで止まる
 VISIBILITY="$(gh api "/repos/${REPO}" --jq .visibility)"
 
-echo "=== Applying security settings to ${REPO} (${VISIBILITY}) ==="
-
-# 有効化の失敗はここでは表示だけにし、成否は最後に実際の設定を読んで判定する
-echo "[1/4] Enabling vulnerability alerts..."
-gh api --method PUT "/repos/${REPO}/vulnerability-alerts" --silent \
-  || echo "  Request failed."
-
-# SECURITY.md の報告窓口。public リポだけの機能
-if [[ "$VISIBILITY" == "public" ]]; then
-  echo "[2/4] Enabling private vulnerability reporting..."
-  gh api --method PUT "/repos/${REPO}/private-vulnerability-reporting" --silent \
-    || echo "  Request failed."
+if $DRY_RUN; then
+  echo "=== Checking security settings of ${REPO} (${VISIBILITY}, dry run: nothing is changed) ==="
 else
-  echo "[2/4] Skipping private vulnerability reporting (public repos only)."
+  echo "=== Applying security settings to ${REPO} (${VISIBILITY}) ==="
 fi
 
-# public リポは無料 / private は GHAS が必要
-echo "[3/4] Enabling secret scanning and push protection..."
-gh api --method PATCH "/repos/${REPO}" --silent --input - <<'PAYLOAD' \
-  || echo "  Request failed (private repos require GHAS)."
+apply_settings() {
+  # 有効化の失敗はここでは表示だけにし、成否は最後に実際の設定を読んで判定する
+  echo "[1/4] Enabling vulnerability alerts..."
+  gh api --method PUT "/repos/${REPO}/vulnerability-alerts" --silent \
+    || echo "  Request failed."
+
+  # SECURITY.md の報告窓口。public リポだけの機能
+  if [[ "$VISIBILITY" == "public" ]]; then
+    echo "[2/4] Enabling private vulnerability reporting..."
+    gh api --method PUT "/repos/${REPO}/private-vulnerability-reporting" --silent \
+      || echo "  Request failed."
+  else
+    echo "[2/4] Skipping private vulnerability reporting (public repos only)."
+  fi
+
+  # public リポは無料 / private は GHAS が必要
+  echo "[3/4] Enabling secret scanning and push protection..."
+  gh api --method PATCH "/repos/${REPO}" --silent --input - <<'PAYLOAD' \
+    || echo "  Request failed (private repos require GHAS)."
 {
   "security_and_analysis": {
     "secret_scanning": { "status": "enabled" },
@@ -69,6 +83,9 @@ gh api --method PATCH "/repos/${REPO}" --silent --input - <<'PAYLOAD' \
   }
 }
 PAYLOAD
+}
+
+$DRY_RUN || apply_settings
 
 echo "[4/4] Verifying settings..."
 
@@ -117,6 +134,7 @@ check() {
   status="$("$@")"
   # 変更の直後は古い値が返ることがあるため、少し待って読み直す
   for _ in 1 2; do
+    $DRY_RUN && break
     is_ok "$status" "$level" && break
     sleep "${VERIFY_INTERVAL:-2}"
     status="$("$@")"
