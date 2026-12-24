@@ -39,92 +39,111 @@ if ! command -v gh &>/dev/null; then
   exit 1
 fi
 
-# 最終サマリーが jq に依存するため、set -e 下で途中失敗しないよう事前に検証。
-if ! command -v jq &>/dev/null; then
-  echo "Error: jq is not installed."
-  exit 1
+# 存在しないリポ名や権限不足は、設定を変える前にここで止まる
+VISIBILITY="$(gh api "/repos/${REPO}" --jq .visibility)"
+
+echo "=== Applying security settings to ${REPO} (${VISIBILITY}) ==="
+
+# 有効化の失敗はここでは表示だけにし、成否は最後に実際の設定を読んで判定する
+echo "[1/4] Enabling vulnerability alerts..."
+gh api --method PUT "/repos/${REPO}/vulnerability-alerts" --silent \
+  || echo "  Request failed."
+
+# SECURITY.md の報告窓口。public リポだけの機能
+if [[ "$VISIBILITY" == "public" ]]; then
+  echo "[2/4] Enabling private vulnerability reporting..."
+  gh api --method PUT "/repos/${REPO}/private-vulnerability-reporting" --silent \
+    || echo "  Request failed."
+else
+  echo "[2/4] Skipping private vulnerability reporting (public repos only)."
 fi
 
-echo "=== Applying security settings to ${REPO} ==="
-
-# Enable vulnerability alerts
-echo "[1/4] Enabling vulnerability alerts..."
-gh api \
-  --method PUT \
-  -H "Accept: application/vnd.github+json" \
-  "/repos/${REPO}/vulnerability-alerts" \
-  --silent \
-  && echo "  Done." \
-  || echo "  Failed to enable vulnerability alerts."
-
-# Enable private vulnerability reporting (SECURITY.md の報告窓口)
-echo "[2/4] Enabling private vulnerability reporting..."
-gh api \
-  --method PUT \
-  -H "Accept: application/vnd.github+json" \
-  "/repos/${REPO}/private-vulnerability-reporting" \
-  --silent \
-  && echo "  Done." \
-  || echo "  Failed to enable private vulnerability reporting."
-
-# Enable secret scanning and push protection
-# (public リポは無料 / private + GHAS なしの場合は失敗するため警告で続行)
+# public リポは無料 / private は GHAS が必要
 echo "[3/4] Enabling secret scanning and push protection..."
-gh api \
-  --method PATCH \
-  -H "Accept: application/vnd.github+json" \
-  "/repos/${REPO}" \
-  --input - <<'PAYLOAD' \
-  && echo "  Done." \
-  || echo "  Failed to enable secret scanning (requires GHAS on private repos)."
+gh api --method PATCH "/repos/${REPO}" --silent --input - <<'PAYLOAD' \
+  || echo "  Request failed (private repos require GHAS)."
 {
   "security_and_analysis": {
-    "secret_scanning": {
-      "status": "enabled"
-    },
-    "secret_scanning_push_protection": {
-      "status": "enabled"
-    }
+    "secret_scanning": { "status": "enabled" },
+    "secret_scanning_push_protection": { "status": "enabled" }
   }
 }
 PAYLOAD
 
-# Verify settings
 echo "[4/4] Verifying settings..."
-VULN_ENABLED=$(gh api \
-  "/repos/${REPO}/vulnerability-alerts" \
-  --silent \
-  -w "%{http_code}" \
-  2>/dev/null || echo "000")
 
-# 204 = 有効, 404 = 無効
-PVR_ENABLED=$(gh api \
-  "/repos/${REPO}/private-vulnerability-reporting" \
-  --silent \
-  -w "%{http_code}" \
-  2>/dev/null || echo "000")
+# 有効なら 204、無効なら 404。ほかの失敗は無効と区別して unknown にする
+vuln_alerts_status() {
+  local err
+  if err="$(gh api "/repos/${REPO}/vulnerability-alerts" --silent 2>&1)"; then
+    echo "enabled"
+  elif [[ "$err" == *"HTTP 404"* ]]; then
+    echo "disabled"
+  else
+    echo "unknown"
+  fi
+}
 
-SECRET_SCANNING=$(gh api \
-  "/repos/${REPO}" \
-  --jq '{
-    secret_scanning: (.security_and_analysis.secret_scanning.status // "unavailable"),
-    push_protection: (.security_and_analysis.secret_scanning_push_protection.status // "unavailable")
-  }')
+# read_setting <パス> <jq 式>。gh は失敗時に応答の本文を標準出力へ出すため、成功時だけ使う
+read_setting() {
+  local out
+  if out="$(gh api "$1" --jq "$2" 2>/dev/null)"; then
+    echo "$out"
+  else
+    echo "unknown"
+  fi
+}
+
+pvr_status() {
+  read_setting "/repos/${REPO}/private-vulnerability-reporting" \
+    'if .enabled then "enabled" else "disabled" end'
+}
+
+analysis_status() {
+  read_setting "/repos/${REPO}" ".security_and_analysis.$1.status // \"unavailable\""
+}
+
+is_ok() {
+  [[ "$1" == "enabled" || ("$2" == "optional" && "$1" == "unavailable") ]]
+}
+
+FAILED=0
+
+# check <表示名> <required|optional> <状態を返すコマンド...>
+# optional は、使えない (unavailable) ことだけを許す。使えるのに無効なら漏れとして扱う
+check() {
+  local label="$1" level="$2" status
+  shift 2
+  status="$("$@")"
+  # 変更の直後は古い値が返ることがあるため、少し待って読み直す
+  for _ in 1 2; do
+    is_ok "$status" "$level" && break
+    sleep "${VERIFY_INTERVAL:-2}"
+    status="$("$@")"
+  done
+  if ! is_ok "$status" "$level"; then
+    FAILED=1
+    status="${status}  <- NOT ENABLED"
+  fi
+  printf '%-18s%s\n' "${label}:" "$status"
+}
 
 echo ""
 echo "=== Configuration Summary ==="
-echo "Repository:       ${REPO}"
-if [[ "$VULN_ENABLED" == "204" ]]; then
-  echo "Vuln alerts:      enabled"
+printf '%-18s%s\n' "Repository:" "$REPO"
+check "Vuln alerts" required vuln_alerts_status
+if [[ "$VISIBILITY" == "public" ]]; then
+  check "PV reporting" required pvr_status
+  check "Secret scanning" required analysis_status secret_scanning
+  check "Push protection" required analysis_status secret_scanning_push_protection
 else
-  echo "Vuln alerts:      unknown (HTTP ${VULN_ENABLED})"
+  check "Secret scanning" optional analysis_status secret_scanning
+  check "Push protection" optional analysis_status secret_scanning_push_protection
 fi
-if [[ "$PVR_ENABLED" == "204" ]]; then
-  echo "PV reporting:     enabled"
-else
-  echo "PV reporting:     unknown (HTTP ${PVR_ENABLED})"
-fi
-echo "Secret scanning:"
-echo "${SECRET_SCANNING}" | jq .
 echo ""
+
+if [[ "$FAILED" -ne 0 ]]; then
+  echo "Error: some required settings are not enabled on ${REPO}." >&2
+  exit 1
+fi
 echo "Done."
